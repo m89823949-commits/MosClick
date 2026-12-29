@@ -1,0 +1,18 @@
+# Build output
+build/
+dist/
+*.o
+*.res
+*.exe
+
+# Local secrets and runtime data — never commit
+data/
+*.dbg
+*.log
+
+# Editors / OS
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

@@ -1,0 +1,48 @@
+name: build
+
+on:
+  push:
+    branches: [master, main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Build
+        shell: msys2 {0}
+        run: ./build.bat
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/MosClick | Out-Null
+          Copy-Item build/MosClick.exe dist/MosClick/
+          Copy-Item build/WebView2Loader.dll dist/MosClick/
+          Copy-Item README.md, LICENSE dist/MosClick/
+          Compress-Archive -Path dist/MosClick/* -DestinationPath dist/MosClick-win64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MosClick-win64
+          path: dist/MosClick-win64.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/MosClick-win64.zip
+          generate_release_notes: true
