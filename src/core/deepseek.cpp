@@ -374,6 +374,7 @@ bool deepSeekSolvePow(const std::string& targetHex, const std::string& prefix, d
 // ------------------------------------------------------------------ accounts
 
 bool DeepSeekAi::loadSession(const std::wstring& path, std::wstring& err) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     err.clear();
     std::string text;
     if (!readFileText(path, text)) {
@@ -445,17 +446,26 @@ bool DeepSeekAi::loadSession(const std::wstring& path, std::wstring& err) {
 }
 
 bool DeepSeekAi::loadAccounts(const std::wstring& path, std::wstring& err, bool importLegacy) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     err.clear();
     storePath_ = path;
     dataDir_ = dirOf(path);
-    accounts_.clear();
-    active_ = 0;
-    cur_ = -1;
-    std::string text;
-    if (readFileText(path, text)) {
+    auto loadFrom = [&](const std::wstring& file, std::wstring& perr) -> bool {
+        accounts_.clear();
+        active_ = 0;
+        cur_ = -1;
+        std::string text;
+        if (!readFileText(file, text)) {
+            perr = L"файл аккаунтов не найден";
+            return false;
+        }
         JVal root;
         if (!jsonParse(text, root) || root.type != JVal::Obj) {
-            err = L"битый JSON аккаунтов DeepSeek: " + path;
+            perr = L"битый JSON аккаунтов DeepSeek: " + file;
+            return false;
+        }
+        if (!root.get("accounts")) {
+            perr = L"файл аккаунтов DeepSeek без списка accounts: " + file;
             return false;
         }
         long long act = 0;
@@ -513,13 +523,24 @@ bool DeepSeekAi::loadAccounts(const std::wstring& path, std::wstring& err, bool 
                 }
             }
         }
-        if (!accounts_.empty()) {
-            active_ = (int)std::max<long long>(0, std::min<long long>(act, (long long)accounts_.size() - 1));
-            if (migrated) saveAccounts();
-            return true;
-        }
+        active_ = (int)std::max<long long>(0, std::min<long long>(act, (long long)accounts_.size() - 1));
+        if (migrated) saveAccounts();
+        return true;
+    };
+
+    std::wstring mainErr;
+    if (loadFrom(path, mainErr)) return true;
+    // Main file is missing or corrupt: try the last known-good backup.
+    std::wstring bakErr;
+    if (loadFrom(path + L".bak", bakErr)) {
+        DeleteFileW(path.c_str());
+        saveAccounts();
+        return true;
     }
     // Legacy single-session file becomes the first account.
+    accounts_.clear();
+    active_ = 0;
+    cur_ = -1;
     std::wstring legacy = importLegacy ? findDeepSeekFile() : std::wstring();
     if (!legacy.empty() && legacy != path) {
         std::wstring lerr;
@@ -531,10 +552,12 @@ bool DeepSeekAi::loadAccounts(const std::wstring& path, std::wstring& err, bool 
             return true;
         }
     }
+    if (mainErr.find(L"не найден") == std::wstring::npos) err = mainErr;
     return true;
 }
 
 bool DeepSeekAi::saveAccounts() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (storePath_.empty()) return false;
     ensureDir(dirOf(storePath_));
     std::string out = "{\"active\":" + std::to_string(active_) + ",\"accounts\":[";
@@ -580,10 +603,19 @@ bool DeepSeekAi::saveAccounts() const {
         out += "}";
     }
     out += "]}";
+    // Atomic replace: write to .tmp, keep previous file as .bak, then swap.
+    std::wstring tmp = storePath_ + L".tmp";
+    if (!writeFileBytes(tmp, (const uint8_t*)out.data(), out.size())) return false;
+    if (GetFileAttributesW(storePath_.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        CopyFileW(storePath_.c_str(), (storePath_ + L".bak").c_str(), FALSE);
+    }
+    if (MoveFileExW(tmp.c_str(), storePath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(tmp.c_str());
     return writeFileBytes(storePath_, (const uint8_t*)out.data(), out.size());
 }
 
 void DeepSeekAi::setActive(int i) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (i < 0 || i >= (int)accounts_.size() || i == active_) return;
     active_ = i;
     saveAccounts();
@@ -591,6 +623,7 @@ void DeepSeekAi::setActive(int i) {
 
 int DeepSeekAi::addAccount(const std::string& token, const std::map<std::string, std::string>& cookies,
                            const std::string& userAgent, const std::string& hifLeim, const std::string& label) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     int maxN = 0;
     for (const auto& a : accounts_) {
         if (a.id.rfind("acc-", 0) == 0) {
@@ -612,6 +645,7 @@ int DeepSeekAi::addAccount(const std::string& token, const std::map<std::string,
 }
 
 void DeepSeekAi::removeAccount(int i) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (i < 0 || i >= (int)accounts_.size()) return;
     accounts_.erase(accounts_.begin() + i);
     if (active_ >= (int)accounts_.size()) active_ = std::max(0, (int)accounts_.size() - 1);
@@ -621,6 +655,7 @@ void DeepSeekAi::removeAccount(int i) {
 
 void DeepSeekAi::updateAccount(int i, const std::string& token, const std::map<std::string, std::string>& cookies,
                                const std::string& userAgent, const std::string& hifLeim) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (i < 0 || i >= (int)accounts_.size()) return;
     auto& acc = accounts_[(size_t)i];
     if (!token.empty()) acc.token = token;
@@ -633,6 +668,7 @@ void DeepSeekAi::updateAccount(int i, const std::string& token, const std::map<s
 }
 
 void DeepSeekAi::markNeedsLogin(int i, bool v) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (i < 0 || i >= (int)accounts_.size()) return;
     if (accounts_[(size_t)i].needsLogin == v) return;
     accounts_[(size_t)i].needsLogin = v;
@@ -640,6 +676,7 @@ void DeepSeekAi::markNeedsLogin(int i, bool v) {
 }
 
 std::string DeepSeekAi::nextAccountId() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     int maxN = 0;
     for (const auto& a : accounts_) {
         if (a.id.rfind("acc-", 0) == 0) {
@@ -651,17 +688,20 @@ std::string DeepSeekAi::nextAccountId() const {
 }
 
 std::wstring DeepSeekAi::profileDirForId(const std::string& id) const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     std::wstring base = envVar(L"LOCALAPPDATA");
     if (base.empty()) base = dataDir_.empty() ? L"data" : dataDir_;
     return base + L"\\MosClick\\wv2\\" + u8toW(id);
 }
 
 std::wstring DeepSeekAi::profileDir(int i) const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (i < 0 || i >= (int)accounts_.size()) return L"";
     return profileDirForId(accounts_[(size_t)i].id);
 }
 
 void DeepSeekAi::resetThread() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     for (auto& a : accounts_) {
         a.chatSessionId.clear();
         a.hasParent = false;
@@ -671,6 +711,7 @@ void DeepSeekAi::resetThread() {
 }
 
 void DeepSeekAi::resetCurrentSession() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (cur_ < 0 || cur_ >= (int)accounts_.size()) return;
     auto& a = accounts_[(size_t)cur_];
     a.chatSessionId.clear();
@@ -679,11 +720,20 @@ void DeepSeekAi::resetCurrentSession() {
     saveAccounts();
 }
 
+int DeepSeekAi::findAccountIndex(const std::string& id) const {
+    for (size_t i = 0; i < accounts_.size(); ++i)
+        if (accounts_[i].id == id) return (int)i;
+    return -1;
+}
+
 bool DeepSeekAi::hasThread() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     return active_ >= 0 && active_ < (int)accounts_.size() && !accounts_[(size_t)active_].chatSessionId.empty();
 }
 
 void DeepSeekAi::useAccount(int idx) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (idx < 0 || idx >= (int)accounts_.size()) return;
     cur_ = idx;
     const auto& acc = accounts_[(size_t)idx];
     std::string ua = acc.userAgent.empty() ? wtoU8(kDefaultUa) : acc.userAgent;
@@ -697,6 +747,7 @@ void DeepSeekAi::useAccount(int idx) {
 }
 
 void DeepSeekAi::saveCurrentCookies() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (cur_ < 0 || cur_ >= (int)accounts_.size() || !http_) return;
     auto& acc = accounts_[(size_t)cur_];
     if (acc.cookies != http_->cookies) {
@@ -705,22 +756,26 @@ void DeepSeekAi::saveCurrentCookies() {
     }
 }
 
-// ------------------------------------------------------------------ HTTP
-
 bool DeepSeekAi::send(const std::wstring& method, const std::wstring& path,
                       const std::vector<std::pair<std::wstring, std::wstring>>& headers, const std::string* body,
                       const std::function<void(const char*, size_t)>& onChunk, HttpResult& res) {
-    if (!http_ || cur_ < 0 || cur_ >= (int)accounts_.size()) {
-        res.error = L"сессия DeepSeek не загружена";
-        return false;
+    std::string token;
+    std::string hif;
+    {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        if (!http_ || cur_ < 0 || cur_ >= (int)accounts_.size()) {
+            res.error = L"сессия DeepSeek не загружена";
+            return false;
+        }
+        token = accounts_[(size_t)cur_].token;
+        hif = accounts_[(size_t)cur_].hifLeim;
     }
-    const auto& acc = accounts_[(size_t)cur_];
     std::vector<std::pair<std::wstring, std::wstring>> all = {
         {L"Accept", L"*/*"},
         {L"Accept-Language", L"ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"},
         {L"Origin", L"https://chat.deepseek.com"},
         {L"Referer", L"https://chat.deepseek.com/"},
-        {L"Authorization", L"Bearer " + u8toW(acc.token)},
+        {L"Authorization", L"Bearer " + u8toW(token)},
         {L"x-client-platform", L"web"},
         {L"x-client-version", L"2.0.0"},
         {L"x-app-version", L"2.0.0"},
@@ -728,7 +783,7 @@ bool DeepSeekAi::send(const std::wstring& method, const std::wstring& path,
         {L"x-client-bundle-id", L"com.deepseek.chat"},
         {L"x-client-timezone-offset", L"7200"},
     };
-    if (!acc.hifLeim.empty()) all.emplace_back(L"x-hif-leim", u8toW(acc.hifLeim));
+    if (!hif.empty()) all.emplace_back(L"x-hif-leim", u8toW(hif));
     for (const auto& h : headers) all.push_back(h);
     res = http_->request(method, std::wstring(kBaseUrl) + path, all, body, onChunk);
     saveCurrentCookies();
@@ -888,8 +943,14 @@ bool DeepSeekAi::powHeader(const std::wstring& targetPath, std::wstring& out, st
 }
 
 bool DeepSeekAi::ensureChatSession(std::wstring& err) {
-    auto& acc = accounts_[(size_t)cur_];
-    if (!acc.chatSessionId.empty()) return true;
+    {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        if (cur_ < 0 || cur_ >= (int)accounts_.size()) {
+            err = L"сессия DeepSeek не загружена";
+            return false;
+        }
+        if (!accounts_[(size_t)cur_].chatSessionId.empty()) return true;
+    }
     std::string body = "{}";
     HttpResult res;
     if (!send(L"POST", L"/api/v0/chat_session/create", {{L"Content-Type", L"application/json"}}, &body, {}, res)) {
@@ -907,6 +968,12 @@ bool DeepSeekAi::ensureChatSession(std::wstring& err) {
         err = L"DeepSeek не создал чат-сессию";
         return false;
     }
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (cur_ < 0 || cur_ >= (int)accounts_.size()) {
+        err = L"сессия DeepSeek не загружена";
+        return false;
+    }
+    auto& acc = accounts_[(size_t)cur_];
     acc.chatSessionId = id;
     acc.hasParent = false;
     acc.parentMessageId = 0;
@@ -921,10 +988,23 @@ bool DeepSeekAi::streamCompletion(const std::wstring& prompt, const std::vector<
         if (!ensureChatSession(err)) return false;
         std::wstring pow;
         if (!powHeader(L"/api/v0/chat/completion", pow, err)) return false;
-        auto& acc = accounts_[(size_t)cur_];
+        std::string sid;
+        bool hasParent = false;
+        long long parentId = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            if (cur_ < 0 || cur_ >= (int)accounts_.size()) {
+                err = L"сессия DeepSeek не загружена";
+                return false;
+            }
+            const auto& acc = accounts_[(size_t)cur_];
+            sid = acc.chatSessionId;
+            hasParent = acc.hasParent;
+            parentId = acc.parentMessageId;
+        }
 
-        std::string body = "{\"chat_session_id\":\"" + jsonEsc(acc.chatSessionId) + "\",\"parent_message_id\":";
-        body += acc.hasParent ? std::to_string(acc.parentMessageId) : "null";
+        std::string body = "{\"chat_session_id\":\"" + jsonEsc(sid) + "\",\"parent_message_id\":";
+        body += hasParent ? std::to_string(parentId) : "null";
         body += ",\"model_type\":\"default\",\"prompt\":\"" + jsonEscW(prompt) + "\",\"ref_file_ids\":[";
         for (size_t i = 0; i < refFileIds.size(); ++i) {
             if (i) body += ",";
@@ -933,6 +1013,7 @@ bool DeepSeekAi::streamCompletion(const std::wstring& prompt, const std::vector<
         body += "],\"thinking_enabled\":false,\"search_enabled\":false,\"preempt\":false}";
 
         std::string accText;
+        std::string sseErr;
         std::string buf;
         size_t scan = 0;
         bool sawData = false;
@@ -948,6 +1029,10 @@ bool DeepSeekAi::streamCompletion(const std::wstring& prompt, const std::vector<
             if (payload == "[DONE]") return;
             JVal ev;
             if (!jsonParse(payload, ev) || ev.type != JVal::Obj) return;
+            if (ev.get("code") && !ev.get("p") && !ev.get("v")) {
+                sseErr = payload;
+                return;
+            }
             if (const JVal* rid = ev.get("response_message_id")) {
                 long long v = 0;
                 if (rid->asInt(v)) {
@@ -1044,10 +1129,24 @@ bool DeepSeekAi::streamCompletion(const std::wstring& prompt, const std::vector<
             }
             return false;
         }
+        if (!sseErr.empty() && accText.empty()) {
+            lastStaleSession_ = false;
+            err = errorFromPayload(200, sseErr);
+            if (lastStaleSession_ && attempt == 0) {
+                resetCurrentSession();
+                err.clear();
+                continue;
+            }
+            if (err.empty()) err = L"DeepSeek вернул ошибку";
+            return false;
+        }
         if (gotResponseId) {
-            acc.parentMessageId = responseMessageId;
-            acc.hasParent = true;
-            saveAccounts();
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            if (cur_ >= 0 && cur_ < (int)accounts_.size()) {
+                accounts_[(size_t)cur_].parentMessageId = responseMessageId;
+                accounts_[(size_t)cur_].hasParent = true;
+                saveAccounts();
+            }
         }
         size_t a = accText.find_first_not_of(" \t\r\n");
         size_t b = accText.find_last_not_of(" \t\r\n");
@@ -1196,47 +1295,68 @@ std::vector<Block> DeepSeekAi::askRichStream(const std::wstring& question, const
         err = L"пустой вопрос";
         return {};
     }
-    if (accounts_.empty()) {
-        err = L"Нет аккаунтов DeepSeek";
-        return {};
+    {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        if (accounts_.empty()) {
+            err = L"Нет аккаунтов DeepSeek";
+            return {};
+        }
     }
-    int n = (int)accounts_.size();
     ULONGLONG now = GetTickCount64();
     bool sawLimit = false, sawAuth = false;
     int firstAuth = -1;
-    for (int attempt = 0; attempt < n; ++attempt) {
-        int idx = (active_ + attempt) % n;
-        auto& acc = accounts_[(size_t)idx];
-        if (acc.needsLogin) {
-            sawAuth = true;
-            if (firstAuth < 0) firstAuth = idx;
-            continue;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        int idx = -1;
+        std::string acctId;
+        {
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            int n = (int)accounts_.size();
+            if (n == 0 || attempt >= n) break;
+            idx = (active_ + attempt) % n;
+            auto& acc = accounts_[(size_t)idx];
+            if (acc.needsLogin) {
+                sawAuth = true;
+                if (firstAuth < 0) firstAuth = idx;
+                continue;
+            }
+            if (acc.limitedUntil > now) {
+                sawLimit = true;
+                continue;
+            }
+            acctId = acc.id;
+            useAccount(idx);
         }
-        if (acc.limitedUntil > now) {
-            sawLimit = true;
-            continue;
-        }
-        useAccount(idx);
         lastAuth_ = lastLimit_ = false;
+        lastStaleSession_ = false;
         err.clear();
         std::wstring answer;
         if (streamCompletion(q, {}, onDelta, answer, err)) {
-            acc.limitedUntil = 0;
-            if (active_ != idx) {
-                active_ = idx;
-                saveAccounts();
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            int i = findAccountIndex(acctId);
+            if (i >= 0) {
+                accounts_[(size_t)i].limitedUntil = 0;
+                if (active_ != i) {
+                    active_ = i;
+                    saveAccounts();
+                }
             }
             return markdownToBlocks(answer);
         }
         if (lastAuth_) {
-            acc.needsLogin = true;
-            saveAccounts();
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            int i = findAccountIndex(acctId);
+            if (i >= 0) {
+                accounts_[(size_t)i].needsLogin = true;
+                saveAccounts();
+            }
             sawAuth = true;
             if (firstAuth < 0) firstAuth = idx;
             continue;
         }
         if (lastLimit_) {
-            acc.limitedUntil = GetTickCount64() + 10 * 60 * 1000;
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            int i = findAccountIndex(acctId);
+            if (i >= 0) accounts_[(size_t)i].limitedUntil = GetTickCount64() + 10 * 60 * 1000;
             sawLimit = true;
             continue;
         }
@@ -1273,47 +1393,68 @@ std::vector<Block> DeepSeekAi::askPhotoRichStream(const std::vector<uint8_t>& im
         err = L"неподдерживаемый формат изображения (нужен PNG, JPEG, GIF или WebP)";
         return {};
     }
-    if (accounts_.empty()) {
-        err = L"Нет аккаунтов DeepSeek";
-        return {};
+    {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        if (accounts_.empty()) {
+            err = L"Нет аккаунтов DeepSeek";
+            return {};
+        }
     }
-    int n = (int)accounts_.size();
     ULONGLONG now = GetTickCount64();
     bool sawLimit = false, sawAuth = false;
     int firstAuth = -1;
-    for (int attempt = 0; attempt < n; ++attempt) {
-        int idx = (active_ + attempt) % n;
-        auto& acc = accounts_[(size_t)idx];
-        if (acc.needsLogin) {
-            sawAuth = true;
-            if (firstAuth < 0) firstAuth = idx;
-            continue;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        int idx = -1;
+        std::string acctId;
+        {
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            int n = (int)accounts_.size();
+            if (n == 0 || attempt >= n) break;
+            idx = (active_ + attempt) % n;
+            auto& acc = accounts_[(size_t)idx];
+            if (acc.needsLogin) {
+                sawAuth = true;
+                if (firstAuth < 0) firstAuth = idx;
+                continue;
+            }
+            if (acc.limitedUntil > now) {
+                sawLimit = true;
+                continue;
+            }
+            acctId = acc.id;
+            useAccount(idx);
         }
-        if (acc.limitedUntil > now) {
-            sawLimit = true;
-            continue;
-        }
-        useAccount(idx);
         lastAuth_ = lastLimit_ = false;
+        lastStaleSession_ = false;
         err.clear();
         std::wstring answer;
         if (askPhotoForCurrent(image, q, onDelta, answer, err)) {
-            acc.limitedUntil = 0;
-            if (active_ != idx) {
-                active_ = idx;
-                saveAccounts();
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            int i = findAccountIndex(acctId);
+            if (i >= 0) {
+                accounts_[(size_t)i].limitedUntil = 0;
+                if (active_ != i) {
+                    active_ = i;
+                    saveAccounts();
+                }
             }
             return markdownToBlocks(answer);
         }
         if (lastAuth_) {
-            acc.needsLogin = true;
-            saveAccounts();
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            int i = findAccountIndex(acctId);
+            if (i >= 0) {
+                accounts_[(size_t)i].needsLogin = true;
+                saveAccounts();
+            }
             sawAuth = true;
             if (firstAuth < 0) firstAuth = idx;
             continue;
         }
         if (lastLimit_) {
-            acc.limitedUntil = GetTickCount64() + 10 * 60 * 1000;
+            std::lock_guard<std::recursive_mutex> lk(mu_);
+            int i = findAccountIndex(acctId);
+            if (i >= 0) accounts_[(size_t)i].limitedUntil = GetTickCount64() + 10 * 60 * 1000;
             sawLimit = true;
             continue;
         }

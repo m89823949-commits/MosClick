@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "../core/autostart.h"
 #include "../core/fsutil.h"
 #include "../core/plaintext.h"
 #include "../core/json.h"
@@ -23,6 +24,8 @@ static const UINT kMsgCaptureDone = WM_APP + 3;
 static const UINT kMsgCaptureCancel = WM_APP + 4;
 static const UINT kMsgPartial = WM_APP + 5;
 const UINT kMsgStt = WM_APP + 6;
+static const UINT kMsgUpdate = WM_APP + 7;
+static const UINT kMsgShow = WM_APP + 10;
 static const UINT kTimerFrame = 1;
 static const UINT kTimerCapture = 2;
 static const wchar_t* kClassName = L"MosClickWindow";
@@ -97,6 +100,19 @@ static void trayPopup(App* app, HWND hwnd) {
     AppendMenuW(m, MF_STRING, 4, L"Аккаунты…");
     AppendMenuW(m, MF_STRING, 5, L"Добавить аккаунт…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    bool autostartOn = isAutostartEnabled();
+    AppendMenuW(m, MF_STRING | (autostartOn ? MF_CHECKED : 0), 8, L"Автозапуск с Windows");
+    AppendMenuW(m, MF_STRING, 6, L"Проверить обновления");
+    if (app->updateState == 3) {
+        std::wstring lbl = L"Перезапустить и обновить до " +
+                           (app->updateInfo.tag.empty() ? app->updateInfo.version : app->updateInfo.tag);
+        AppendMenuW(m, MF_STRING, 7, lbl.c_str());
+    } else if (app->updateState == 2) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 7, L"Обновление скачивается…");
+    } else if (app->updateState == 4) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 7, L"Обновление устанавливается…");
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 3, L"Выход");
     POINT pt;
     GetCursorPos(&pt);
@@ -113,6 +129,12 @@ static void trayPopup(App* app, HWND hwnd) {
         app->openOnboarding(false);
     } else if (cmd == 5) {
         app->startAddAccountFromTray();
+    } else if (cmd == 6) {
+        app->startUpdateCheck(true);
+    } else if (cmd == 7) {
+        app->installUpdateAndExit(true);
+    } else if (cmd == 8) {
+        app->toggleAutostart();
     } else if (cmd == 3) {
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
     }
@@ -212,6 +234,10 @@ bool App::create(HINSTANCE inst, const AppOptions& options) {
     now = 0;
     appear = 1.0;
     buildHitRects();
+    if (opt.autoMode.empty()) {
+        ensureAutostartRegistered();
+        updateNextCheck = 4.0;
+    }
 
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
@@ -233,6 +259,7 @@ int App::run() {
     }
     if (worker.joinable()) worker.detach();
     if (sttWorker.joinable()) sttWorker.detach();
+    if (updateWorker.joinable()) updateWorker.detach();
     return (int)msg.wParam;
 }
 
@@ -278,6 +305,7 @@ void App::updateHover(int cx, int cy) {
         else if (rNew.contains(x, y))
             h = HNew;
     }
+    if (rToast.w > 0 && rToast.contains(x, y) && toastIsUpdate && updateState == 3) h = HToast;
     if (h != hover) {
         hover = h;
         dirty = true;
@@ -350,6 +378,11 @@ void App::buildHitRects() {
     if (collapsedBarVisible()) {
         rExpand = {kPanelX, kPillY + kPillH + 6.f, kPanelW, 30.f};
         rExpandClose = {kPanelX + kPanelW - 30.f, kPillY + kPillH + 6.f, 30.f, 30.f};
+    }
+    rToast = Rect{};
+    if (ph <= 0.6f && toastUntil > now && !toastText.empty()) {
+        float ty = kPillY + kPillH + 6.f + (collapsedBarVisible() ? 34.f : 0.f);
+        rToast = {kPanelX, ty, kPanelW, 30.f};
     }
     if (panelTargetH > 1.f) {
         float hbCy = panelY() + kHeaderH / 2.f;
@@ -489,6 +522,7 @@ void App::tick() {
         applyPartial(pendingPartial);
     }
     maybePeriodicRefresh();
+    maybeAutoUpdate();
     runAuto();
     if (anim || dirty) {
         bool fast = dirty || appear > 0.0 || std::fabs(expand - expTarget) > 0.0005 || recording ||
@@ -505,10 +539,119 @@ void App::tick() {
 
 // ------------------------------------------------------------------ sending
 
-void App::showToast(const std::wstring& text) {
+void App::showToast(const std::wstring& text, double dur, bool isUpdate) {
     toastText = text;
-    toastUntil = now + 1.5;
+    toastUntil = now + dur;
+    toastIsUpdate = isUpdate;
     dirty = true;
+}
+
+void App::maybeAutoUpdate() {
+    if (!opt.autoMode.empty()) return;
+    if (updateState != 0) return;
+    if (now < updateNextCheck) return;
+    updateNextCheck = now + 3.0 * 3600.0;
+    startUpdateCheck(false);
+}
+
+void App::startUpdateCheck(bool userAsked) {
+    if (!opt.autoMode.empty()) return;
+    if (updateState == 1 || updateState == 2 || updateState == 4) return;
+    if (updateWorker.joinable()) updateWorker.join();
+    updateState = 1;
+    updateUserAsked = userAsked;
+    if (userAsked) showToast(L"Проверяю обновления…", 2.0);
+    HWND h = hwnd;
+    updateWorker = std::thread([h]() {
+        auto* p = new UpdatePayload();
+        p->kind = 1;
+        std::wstring err;
+        p->ok = checkForUpdate(p->info, err);
+        p->err = err;
+        if (!PostMessageW(h, kMsgUpdate, 0, (LPARAM)p)) delete p;
+    });
+}
+
+void App::startUpdateDownload() {
+    if (updateWorker.joinable()) updateWorker.join();
+    updateState = 2;
+    HWND h = hwnd;
+    std::wstring url = updateInfo.url;
+    long long sz = updateInfo.size;
+    std::wstring root = updateRootDir();
+    updateWorker = std::thread([h, url, sz, root]() {
+        auto* p = new UpdatePayload();
+        p->kind = 2;
+        std::wstring err;
+        std::wstring zip = root + L"\\MosClick-win64.zip";
+        std::wstring pkg = root + L"\\pkg";
+        if (downloadUpdate(url, zip, sz, err) && extractUpdate(zip, pkg, err)) {
+            p->ok = true;
+        } else {
+            p->ok = false;
+            p->err = err;
+        }
+        if (!PostMessageW(h, kMsgUpdate, 0, (LPARAM)p)) delete p;
+    });
+}
+
+void App::onUpdatePayload(UpdatePayload* p) {
+    if (!p) return;
+    bool asked = updateUserAsked;
+    updateUserAsked = false;
+    if (p->kind == 1) {
+        if (!p->ok) {
+            updateState = 0;
+            if (asked) showToast(L"Не удалось проверить обновления", 2.5);
+            return;
+        }
+        if (!p->info.available) {
+            updateState = 0;
+            if (asked) showToast(L"У тебя последняя версия", 2.2);
+            return;
+        }
+        updateInfo = p->info;
+        showToast(L"Вышло обновление " + updateInfo.tag + L" — скачиваю…", 3.0);
+        startUpdateDownload();
+    } else if (p->kind == 2) {
+        if (p->ok) {
+            updateState = 3;
+            showToast(L"Обновление " + updateInfo.tag + L" готово — нажми, чтобы перезапустить", 20.0, true);
+            dirty = true;
+        } else {
+            updateState = 0;
+            showToast(L"Не удалось скачать обновление", 3.0);
+            updateNextCheck = now + 3600.0;
+        }
+    }
+}
+
+void App::installUpdateAndExit(bool restart) {
+    if (updateState != 3) return;
+    std::wstring err;
+    std::wstring root = updateRootDir();
+    if (!launchUpdateInstaller(root, root + L"\\pkg", exeDir(), GetCurrentProcessId(), restart, err)) {
+        showToast(L"Не удалось установить обновление", 3.0);
+        return;
+    }
+    updateState = 4;
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+}
+
+void App::maybeApplyUpdateOnExit() {
+    if (updateState != 3 || !opt.autoMode.empty()) return;
+    std::wstring err;
+    std::wstring root = updateRootDir();
+    if (launchUpdateInstaller(root, root + L"\\pkg", exeDir(), GetCurrentProcessId(), false, err)) updateState = 4;
+}
+
+void App::toggleAutostart() {
+    bool cur = isAutostartEnabled();
+    bool ok = setAutostart(!cur);
+    if (!ok)
+        showToast(L"Не удалось изменить автозапуск", 2.5);
+    else
+        showToast(!cur ? L"Автозапуск включён" : L"Автозапуск выключен", 2.0);
 }
 
 // ------------------------------------------------------------------ accounts
@@ -869,12 +1012,9 @@ void App::startRecognition(const std::vector<uint8_t>& wav) {
 void App::applyRecognized(const std::wstring& text) {
     std::wstring t = trimW(text);
     if (t.empty()) return;
-    if (hasSelection()) deleteSelection();
     std::wstring ins = t;
     if (caret > 0 && input[caret - 1] != L' ' && input[caret - 1] != L'\t') ins = L" " + ins;
-    input.insert(caret, ins);
-    caret += ins.size();
-    selAnchor = caret;
+    insertText(ins);
     inputScroll = 0;
     dirty = true;
 }
@@ -1103,6 +1243,9 @@ void App::onClick(int hit) {
             updatePanelTarget();
             dirty = true;
             break;
+        case HToast:
+            if (updateState == 3) installUpdateAndExit(true);
+            break;
         default: break;
     }
 }
@@ -1126,8 +1269,17 @@ void App::deleteSelection() {
 void App::insertText(const std::wstring& t) {
     if (t.empty()) return;
     if (hasSelection()) deleteSelection();
-    input.insert(caret, t);
-    caret += t.size();
+    const size_t kMaxInput = 4000;
+    std::wstring add = t;
+    if (input.size() + add.size() > kMaxInput) {
+        if (input.size() >= kMaxInput) {
+            showToast(L"Слишком длинный текст", 1.8);
+            return;
+        }
+        add.resize(kMaxInput - input.size());
+    }
+    input.insert(caret, add);
+    caret += add.size();
     selAnchor = caret;
     dirty = true;
 }
@@ -1829,6 +1981,28 @@ LRESULT App::proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case kMsgUpdate: {
+            std::unique_ptr<UpdatePayload> p((UpdatePayload*)lp);
+            if (p) onUpdatePayload(p.get());
+            return 0;
+        }
+        case kMsgShow:
+            showWindow(true);
+            return 0;
+        case WM_DPICHANGED: {
+            dpi = HIWORD(wp);
+            S = (float)dpi / 96.f;
+            RECT* pr = (RECT*)lp;
+            if (pr) {
+                winX = pr->left;
+                winY = pr->top;
+            }
+            updateGeometry();
+            SetWindowPos(h, nullptr, winX, winY, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
+            buildHitRects();
+            dirty = true;
+            return 0;
+        }
         case kMsgCaptureDone:
             overlay.reset();
             hover = HNone;
@@ -1840,9 +2014,11 @@ LRESULT App::proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             dirty = true;
             return 0;
         case WM_CLOSE:
+            maybeApplyUpdateOnExit();
             DestroyWindow(h);
             return 0;
         case WM_DESTROY:
+            if (updateWorker.joinable()) updateWorker.detach();
             KillTimer(h, kTimerFrame);
             UnregisterHotKey(h, 1);
             trayRemove(h);

@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,9 +44,18 @@ public:
     // Multi-account store (data/accounts.json). Falls back to the legacy single session file.
     bool loadAccounts(const std::wstring& path, std::wstring& err, bool importLegacy = true);
     bool saveAccounts() const;
-    int accountCount() const { return (int)accounts_.size(); }
-    int activeIndex() const { return active_; }
-    const DeepSeekAccount& account(int i) const { return accounts_[(size_t)i]; }
+    int accountCount() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return (int)accounts_.size();
+    }
+    int activeIndex() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return active_;
+    }
+    const DeepSeekAccount& account(int i) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return accounts_[(size_t)i];
+    }
     void setActive(int i);
     int addAccount(const std::string& token, const std::map<std::string, std::string>& cookies,
                    const std::string& userAgent, const std::string& hifLeim, const std::string& label);
@@ -59,7 +69,10 @@ public:
 
     // Single-session loader for the CLI harness.
     bool loadSession(const std::wstring& path, std::wstring& err);
-    bool hasSession() const { return !accounts_.empty(); }
+    bool hasSession() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return !accounts_.empty();
+    }
 
     void resetThread();
     bool hasThread() const;
@@ -90,7 +103,9 @@ private:
     void useAccount(int idx);
     void saveCurrentCookies();
     void resetCurrentSession();
+    int findAccountIndex(const std::string& id) const;
 
+    mutable std::recursive_mutex mu_;
     std::vector<DeepSeekAccount> accounts_;
     int active_ = 0;
     int cur_ = -1;

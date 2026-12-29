@@ -21,6 +21,7 @@ VoiceRecorder::~VoiceRecorder() {
 
 bool VoiceRecorder::start() {
     if (active_.load()) return true;
+    if (th_.joinable()) th_.join();
     stop_ = false;
     pcm_.assign((size_t)kRate * 2 * kMaxSeconds, 0);
     pcmSize_ = 0;
@@ -53,7 +54,14 @@ void VoiceRecorder::loop() {
         waveInPrepareHeader(hwi_, &hdrs[i], sizeof(WAVEHDR));
         waveInAddBuffer(hwi_, &hdrs[i], sizeof(WAVEHDR));
     }
-    waveInStart(hwi_);
+    if (waveInStart(hwi_) != MMSYSERR_NOERROR) {
+        for (int i = 0; i < kBufs; ++i) waveInUnprepareHeader(hwi_, &hdrs[i], sizeof(WAVEHDR));
+        waveInClose(hwi_);
+        hwi_ = nullptr;
+        level_ = 0.f;
+        active_ = false;
+        return;
+    }
     while (!stop_.load()) {
         bool any = false;
         for (int i = 0; i < kBufs; ++i) {

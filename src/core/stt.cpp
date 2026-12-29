@@ -71,21 +71,36 @@ bool googleRecognizeWav(const std::vector<uint8_t>& wav, std::wstring& text, std
         }
     }
 
-    HttpClient http;
-    http.rawHeaders = true;
-    http.serviceName = L"Google Speech";
-    std::vector<std::pair<std::wstring, std::wstring>> headers = {
-        {L"Accept", L"*/*"},
-        {L"Content-Type", L"audio/l16; rate=" + std::to_wstring(rate) + L"; channels=1"},
-    };
     std::wstring url = speechUrl();
     if (url.empty()) {
         err = L"Не задан ключ Google Speech. Добавь его: MosClick.exe --set-key google_speech <ключ>";
         return false;
     }
-    HttpResult r = http.request(L"POST", url, headers, &body);
+    HttpResult r;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        HttpClient http;
+        http.rawHeaders = true;
+        http.serviceName = L"Google Speech";
+        std::vector<std::pair<std::wstring, std::wstring>> headers = {
+            {L"Accept", L"*/*"},
+            {L"Content-Type", L"audio/l16; rate=" + std::to_wstring(rate) + L"; channels=1"},
+        };
+        r = http.request(L"POST", url, headers, &body);
+        if (r.ok() && r.status == 200) break;
+        bool retryable = !r.ok() || r.status == 429 || r.status >= 500;
+        if (!retryable || attempt == 2) break;
+        Sleep(700 * (attempt + 1));
+    }
     if (!r.ok()) {
         err = r.error;
+        return false;
+    }
+    if (r.status == 400 || r.status == 401 || r.status == 403) {
+        err = L"Google Speech: ключ не принят (HTTP " + std::to_wstring(r.status) + L")";
+        return false;
+    }
+    if (r.status == 429) {
+        err = L"Google Speech: слишком много запросов — попробуй через минуту";
         return false;
     }
     if (r.status != 200) {

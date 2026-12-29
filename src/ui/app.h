@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../core/deepseek.h"
+#include "../core/updater.h"
 #include "../core/recorder.h"
 #include "../core/http.h"
 #include "capture.h"
@@ -30,6 +31,13 @@ struct SttPayload {
     std::wstring error;
 };
 
+struct UpdatePayload {
+    int kind = 0;  // 1 = check result, 2 = download + extract result
+    bool ok = false;
+    UpdateInfo info;
+    std::wstring err;
+};
+
 enum class Phase { Idle, Thinking, Done, Error };
 
 struct AppOptions {
@@ -38,6 +46,9 @@ struct AppOptions {
     std::wstring autoQuestion;
     std::wstring shotPath;
     std::wstring accountsFile;  // --accounts-file: override data/accounts.json
+    bool showVersion = false;
+    bool checkUpdate = false;
+    bool testUpdate = false;
 };
 
 struct App {
@@ -73,11 +84,11 @@ struct App {
     bool lastBlink = true;
 
     // ---- hover / press
-    enum Hit { HNone = 0, HSend, HCam, HMic, HChip, HChipX, HNew, HCopy, HCollapse, HInput, HWhale, HExpand, HExpandClose };
+    enum Hit { HNone = 0, HSend, HCam, HMic, HChip, HChipX, HNew, HCopy, HCollapse, HInput, HWhale, HExpand, HExpandClose, HToast };
     int hover = HNone, pressed = HNone;
     int cursorType = 0;  // 0 arrow, 1 hand, 2 ibeam
-    double hv[14] = {};
-    double pv[14] = {};
+    double hv[15] = {};
+    double pv[15] = {};
     bool tracking = false;
 
     // ---- state
@@ -143,7 +154,7 @@ struct App {
         float x = 0, y = 0, w = 0, h = 0;
         bool contains(float px, float py) const { return px >= x && px <= x + w && py >= y && py <= y + h; }
     };
-    Rect rSend, rCam, rMic, rChip, rChipX, rInput, rPill, rWhale, rPanel, rView, rScroll, rNew, rCopy, rCollapse, rExpand, rExpandClose;
+    Rect rSend, rCam, rMic, rChip, rChipX, rInput, rPill, rWhale, rPanel, rView, rScroll, rNew, rCopy, rCollapse, rExpand, rExpandClose, rToast;
 
     // ---- networking
     std::shared_ptr<DeepSeekAi> deepSeek;
@@ -159,6 +170,14 @@ struct App {
     std::thread worker;
     unsigned sttGen = 0;
     std::thread sttWorker;
+
+    // ---- update / autostart
+    int updateState = 0;  // 0 idle, 1 checking, 2 downloading, 3 ready, 4 installing
+    UpdateInfo updateInfo;
+    bool updateUserAsked = false;
+    double updateNextCheck = 0.0;
+    bool toastIsUpdate = false;
+    std::thread updateWorker;
 
     // ---- capture
     std::unique_ptr<CaptureOverlay> overlay;
@@ -211,7 +230,14 @@ struct App {
     void maybePeriodicRefresh();
     bool profileExists(int idx) const;
     void copyAnswer();
-    void showToast(const std::wstring& text);
+    void showToast(const std::wstring& text, double dur = 1.5, bool isUpdate = false);
+    void maybeAutoUpdate();
+    void startUpdateCheck(bool userAsked);
+    void startUpdateDownload();
+    void onUpdatePayload(UpdatePayload* p);
+    void installUpdateAndExit(bool restart);
+    void maybeApplyUpdateOnExit();
+    void toggleAutostart();
 
     void beginCapture();
     void startCaptureOverlay();

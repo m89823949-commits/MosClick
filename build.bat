@@ -16,7 +16,7 @@ g++ -std=c++20 -O2 -municode -mwindows -DNOMINMAX -DWINVER=0x0A00 -D_WIN32_WINNT
   src\core\strutil.cpp src\core\json.cpp src\core\http.cpp src\core\latex.cpp ^
   src\core\plaintext.cpp src\core\deepseek.cpp src\core\markdown.cpp ^
   src\core\stt.cpp src\core\recorder.cpp ^
-  src\core\fsutil.cpp src\core\secrets.cpp ^
+  src\core\fsutil.cpp src\core\secrets.cpp src\core\updater.cpp src\core\autostart.cpp ^
   build\app.res ^
   -lgdiplus -lwinhttp -lbcrypt -lcrypt32 -lole32 -luuid -lshell32 -lgdi32 -lwinmm -ldwmapi ^
   -static -static-libgcc -static-libstdc++
