@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 
 const JVal* JVal::get(const std::string& key) const {
     if (type != Obj) return nullptr;
@@ -12,7 +13,7 @@ const JVal* JVal::get(const std::string& key) const {
 
 bool JVal::asInt(long long& out) const {
     if (type == Num) {
-        out = (long long)num;
+        out = hasInt ? inum : (long long)num;
         return true;
     }
     if (type == Str && !str.empty()) {
@@ -211,12 +212,23 @@ struct Parser {
             return true;
         }
         {
+            const size_t start = i;
             char* endp = nullptr;
             double v = strtod(s.c_str() + i, &endp);
             if (endp == s.c_str() + i) return false;
             i = (size_t)(endp - s.c_str());
             out.type = JVal::Num;
             out.num = v;
+            const std::string tok = s.substr(start, i - start);
+            if (tok.find_first_of(".eE") == std::string::npos && tok.size() <= 19) {
+                errno = 0;
+                char* iend = nullptr;
+                long long iv = strtoll(tok.c_str(), &iend, 10);
+                if (iend && *iend == 0 && errno != ERANGE) {
+                    out.inum = iv;
+                    out.hasInt = true;
+                }
+            }
             return true;
         }
     }

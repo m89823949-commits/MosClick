@@ -8,6 +8,8 @@ struct JVal {
     enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
     bool b = false;
     double num = 0;
+    long long inum = 0;
+    bool hasInt = false;
     std::string str;
     std::vector<JVal> arr;
     std::vector<std::pair<std::string, JVal>> obj;

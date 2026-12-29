@@ -4,8 +4,8 @@
 101 RCDATA "assets/logo.png"
 
 1 VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION 1,0,2,0
+PRODUCTVERSION 1,0,2,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -13,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "MosClick"
       VALUE "FileDescription", "MosClick — локальный ИИ в пилюле"
-      VALUE "FileVersion", "1.0.1.0"
+      VALUE "FileVersion", "1.0.2.0"
       VALUE "InternalName", "MosClick"
       VALUE "OriginalFilename", "MosClick.exe"
       VALUE "ProductName", "MosClick"
-      VALUE "ProductVersion", "1.0.1.0"
+      VALUE "ProductVersion", "1.0.2.0"
     END
   END
   BLOCK "VarFileInfo"

@@ -89,6 +89,7 @@ private:
                             std::wstring& out, std::wstring& err);
     void useAccount(int idx);
     void saveCurrentCookies();
+    void resetCurrentSession();
 
     std::vector<DeepSeekAccount> accounts_;
     int active_ = 0;
@@ -99,4 +100,5 @@ private:
     std::string httpUa_;
     bool lastAuth_ = false;
     bool lastLimit_ = false;
+    bool lastStaleSession_ = false;
 };

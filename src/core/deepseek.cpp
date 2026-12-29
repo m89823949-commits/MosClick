@@ -670,6 +670,15 @@ void DeepSeekAi::resetThread() {
     saveAccounts();
 }
 
+void DeepSeekAi::resetCurrentSession() {
+    if (cur_ < 0 || cur_ >= (int)accounts_.size()) return;
+    auto& a = accounts_[(size_t)cur_];
+    a.chatSessionId.clear();
+    a.hasParent = false;
+    a.parentMessageId = 0;
+    saveAccounts();
+}
+
 bool DeepSeekAi::hasThread() const {
     return active_ >= 0 && active_ < (int)accounts_.size() && !accounts_[(size_t)active_].chatSessionId.empty();
 }
@@ -729,6 +738,7 @@ bool DeepSeekAi::send(const std::wstring& method, const std::wstring& path,
 std::wstring DeepSeekAi::errorFromPayload(int status, const std::string& raw) {
     lastAuth_ = false;
     lastLimit_ = false;
+    lastStaleSession_ = false;
     std::string lower = raw;
     for (auto& c : lower)
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
@@ -772,6 +782,18 @@ std::wstring DeepSeekAi::errorFromPayload(int status, const std::string& raw) {
             msgLower.find("лимит") != std::string::npos || msgLower.find("перегружен") != std::string::npos) {
             lastLimit_ = true;
             return L"DeepSeek: лимит запросов — попробуй позже";
+        }
+        bool stale = (hasBiz && bizCode == 26) || (hasCode && code == 26) ||
+                     msgLower.find("invalid message id") != std::string::npos ||
+                     msgLower.find("invalid chat session") != std::string::npos ||
+                     msgLower.find("chat session not found") != std::string::npos ||
+                     msgLower.find("chat_session not found") != std::string::npos ||
+                     msgLower.find("session not found") != std::string::npos ||
+                     msgLower.find("message not found") != std::string::npos ||
+                     msgLower.find("invalid parent") != std::string::npos;
+        if (stale) {
+            lastStaleSession_ = true;
+            return L"DeepSeek: диалог устарел — начинаю новый чат";
         }
         if (hasBiz || hasCode) {
             long long c = hasBiz ? bizCode : code;
@@ -894,144 +916,150 @@ bool DeepSeekAi::ensureChatSession(std::wstring& err) {
 
 bool DeepSeekAi::streamCompletion(const std::wstring& prompt, const std::vector<std::string>& refFileIds,
                                   const DeltaFn& onDelta, std::wstring& out, std::wstring& err) {
-    if (!ensureChatSession(err)) return false;
-    std::wstring pow;
-    if (!powHeader(L"/api/v0/chat/completion", pow, err)) return false;
-    auto& acc = accounts_[(size_t)cur_];
+    lastStaleSession_ = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!ensureChatSession(err)) return false;
+        std::wstring pow;
+        if (!powHeader(L"/api/v0/chat/completion", pow, err)) return false;
+        auto& acc = accounts_[(size_t)cur_];
 
-    std::string body = "{\"chat_session_id\":\"" + jsonEsc(acc.chatSessionId) + "\",\"parent_message_id\":";
-    body += acc.hasParent ? std::to_string(acc.parentMessageId) : "null";
-    body += ",\"model_type\":\"default\",\"prompt\":\"" + jsonEscW(prompt) + "\",\"ref_file_ids\":[";
-    for (size_t i = 0; i < refFileIds.size(); ++i) {
-        if (i) body += ",";
-        body += "\"" + jsonEsc(refFileIds[i]) + "\"";
-    }
-    body += "],\"thinking_enabled\":false,\"search_enabled\":false,\"preempt\":false}";
-
-    std::string accText;
-    std::string buf;
-    size_t scan = 0;
-    bool sawData = false;
-    int currentType = 0;  // 0 none, 1 RESPONSE, 2 THINK
-    long long responseMessageId = -1;
-    bool gotResponseId = false;
-
-    auto processLine = [&](std::string line) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.rfind("data: ", 0) != 0) return;
-        sawData = true;
-        std::string payload = line.substr(6);
-        if (payload == "[DONE]") return;
-        JVal ev;
-        if (!jsonParse(payload, ev) || ev.type != JVal::Obj) return;
-        if (const JVal* rid = ev.get("response_message_id")) {
-            long long v = 0;
-            if (rid->asInt(v)) {
-                responseMessageId = v;
-                gotResponseId = true;
-            }
+        std::string body = "{\"chat_session_id\":\"" + jsonEsc(acc.chatSessionId) + "\",\"parent_message_id\":";
+        body += acc.hasParent ? std::to_string(acc.parentMessageId) : "null";
+        body += ",\"model_type\":\"default\",\"prompt\":\"" + jsonEscW(prompt) + "\",\"ref_file_ids\":[";
+        for (size_t i = 0; i < refFileIds.size(); ++i) {
+            if (i) body += ",";
+            body += "\"" + jsonEsc(refFileIds[i]) + "\"";
         }
-        const JVal* value = ev.get("v");
-        std::string path = ev.get("p") ? ev.get("p")->asStr() : "";
-        bool appended = false;
-        if (value && value->type == JVal::Obj && value->get("response")) {
-            const JVal* resp = value->get("response");
-            if (resp && resp->type == JVal::Obj) {
-                if (const JVal* mid = resp->get("message_id")) {
-                    long long v = 0;
-                    if (mid->asInt(v)) {
-                        responseMessageId = v;
-                        gotResponseId = true;
-                    }
+        body += "],\"thinking_enabled\":false,\"search_enabled\":false,\"preempt\":false}";
+
+        std::string accText;
+        std::string buf;
+        size_t scan = 0;
+        bool sawData = false;
+        int currentType = 0;  // 0 none, 1 RESPONSE, 2 THINK
+        long long responseMessageId = -1;
+        bool gotResponseId = false;
+
+        auto processLine = [&](std::string line) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("data: ", 0) != 0) return;
+            sawData = true;
+            std::string payload = line.substr(6);
+            if (payload == "[DONE]") return;
+            JVal ev;
+            if (!jsonParse(payload, ev) || ev.type != JVal::Obj) return;
+            if (const JVal* rid = ev.get("response_message_id")) {
+                long long v = 0;
+                if (rid->asInt(v)) {
+                    responseMessageId = v;
+                    gotResponseId = true;
                 }
-                if (const JVal* frags = resp->get("fragments")) {
-                    if (frags->type == JVal::Arr) {
-                        for (const auto& f : frags->arr) {
-                            if (f.type != JVal::Obj) continue;
-                            std::string ftype = f.get("type") ? f.get("type")->asStr() : "";
-                            if (ftype == "RESPONSE") {
-                                currentType = 1;
-                                if (const JVal* content = f.get("content")) {
-                                    std::string s = content->asStr();
-                                    if (!s.empty()) {
-                                        accText += s;
-                                        appended = true;
+            }
+            const JVal* value = ev.get("v");
+            std::string path = ev.get("p") ? ev.get("p")->asStr() : "";
+            bool appended = false;
+            if (value && value->type == JVal::Obj && value->get("response")) {
+                const JVal* resp = value->get("response");
+                if (resp && resp->type == JVal::Obj) {
+                    if (const JVal* mid = resp->get("message_id")) {
+                        long long v = 0;
+                        if (mid->asInt(v)) {
+                            responseMessageId = v;
+                            gotResponseId = true;
+                        }
+                    }
+                    if (const JVal* frags = resp->get("fragments")) {
+                        if (frags->type == JVal::Arr) {
+                            for (const auto& f : frags->arr) {
+                                if (f.type != JVal::Obj) continue;
+                                std::string ftype = f.get("type") ? f.get("type")->asStr() : "";
+                                if (ftype == "RESPONSE") {
+                                    currentType = 1;
+                                    if (const JVal* content = f.get("content")) {
+                                        std::string s = content->asStr();
+                                        if (!s.empty()) {
+                                            accText += s;
+                                            appended = true;
+                                        }
                                     }
+                                } else if (ftype == "THINK") {
+                                    currentType = 2;
                                 }
-                            } else if (ftype == "THINK") {
-                                currentType = 2;
                             }
                         }
                     }
                 }
-            }
-        } else if (path == "response/fragments" && value && value->type == JVal::Arr) {
-            for (const auto& f : value->arr) {
-                if (f.type != JVal::Obj) continue;
-                std::string ftype = f.get("type") ? f.get("type")->asStr() : "";
-                if (ftype == "RESPONSE") {
-                    currentType = 1;
-                    std::string s = f.get("content") ? f.get("content")->asStr() : "";
-                    if (!s.empty() && accText.empty()) {
-                        accText += s;
-                        appended = true;
+            } else if (path == "response/fragments" && value && value->type == JVal::Arr) {
+                for (const auto& f : value->arr) {
+                    if (f.type != JVal::Obj) continue;
+                    std::string ftype = f.get("type") ? f.get("type")->asStr() : "";
+                    if (ftype == "RESPONSE") {
+                        currentType = 1;
+                        std::string s = f.get("content") ? f.get("content")->asStr() : "";
+                        if (!s.empty() && accText.empty()) {
+                            accText += s;
+                            appended = true;
+                        }
                     }
                 }
+            } else if (path == "response/status" && value && value->type == JVal::Str && value->str == "FINISHED") {
+                // done
+            } else if (value && value->type == JVal::Str && currentType == 1 &&
+                       (path.empty() || path == "response/fragments/-1/content")) {
+                if (!value->str.empty()) {
+                    accText += value->str;
+                    appended = true;
+                }
             }
-        } else if (path == "response/status" && value && value->type == JVal::Str && value->str == "FINISHED") {
-            // done
-        } else if (value && value->type == JVal::Str && currentType == 1 &&
-                   (path.empty() || path == "response/fragments/-1/content")) {
-            if (!value->str.empty()) {
-                accText += value->str;
-                appended = true;
+            if (appended && onDelta) onDelta(u8toW(accText));
+        };
+
+        auto feed = [&](const char* data, size_t n) {
+            buf.append(data, n);
+            size_t nl;
+            while ((nl = buf.find('\n', scan)) != std::string::npos) {
+                processLine(buf.substr(scan, nl - scan));
+                scan = nl + 1;
             }
-        }
-        if (appended && onDelta) onDelta(u8toW(accText));
-    };
+        };
 
-    auto feed = [&](const char* data, size_t n) {
-        buf.append(data, n);
-        size_t nl;
-        while ((nl = buf.find('\n', scan)) != std::string::npos) {
-            processLine(buf.substr(scan, nl - scan));
-            scan = nl + 1;
+        HttpResult res;
+        std::vector<std::pair<std::wstring, std::wstring>> headers = {
+            {L"Content-Type", L"application/json"},
+            {L"x-ds-pow-response", pow},
+        };
+        send(L"POST", L"/api/v0/chat/completion", headers, &body, feed, res);
+        if (scan < buf.size()) processLine(buf.substr(scan));
+        if (!res.ok()) {
+            err = res.error;
+            return false;
         }
-    };
-
-    HttpResult res;
-    std::vector<std::pair<std::wstring, std::wstring>> headers = {
-        {L"Content-Type", L"application/json"},
-        {L"x-ds-pow-response", pow},
-    };
-    send(L"POST", L"/api/v0/chat/completion", headers, &body, feed, res);
-    if (scan < buf.size()) processLine(buf.substr(scan));
-    if (!res.ok()) {
-        err = res.error;
-        return false;
+        if (res.status != 200 || (!sawData && !res.body.empty() && res.body[0] == '{')) {
+            lastStaleSession_ = false;
+            err = errorFromPayload(res.status, res.body);
+            if (lastStaleSession_ && attempt == 0 && accText.empty()) {
+                resetCurrentSession();
+                err.clear();
+                continue;
+            }
+            return false;
+        }
+        if (gotResponseId) {
+            acc.parentMessageId = responseMessageId;
+            acc.hasParent = true;
+            saveAccounts();
+        }
+        size_t a = accText.find_first_not_of(" \t\r\n");
+        size_t b = accText.find_last_not_of(" \t\r\n");
+        std::string text = (a == std::string::npos) ? "" : accText.substr(a, b - a + 1);
+        if (text.empty()) {
+            err = L"DeepSeek вернул пустой ответ";
+            return false;
+        }
+        out = u8toW(text);
+        return true;
     }
-    if (res.status != 200) {
-        err = errorFromPayload(res.status, res.body);
-        return false;
-    }
-    if (!sawData && !res.body.empty() && res.body[0] == '{') {
-        err = errorFromPayload(res.status, res.body);
-        return false;
-    }
-    if (gotResponseId) {
-        acc.parentMessageId = responseMessageId;
-        acc.hasParent = true;
-        saveAccounts();
-    }
-    size_t a = accText.find_first_not_of(" \t\r\n");
-    size_t b = accText.find_last_not_of(" \t\r\n");
-    std::string text = (a == std::string::npos) ? "" : accText.substr(a, b - a + 1);
-    if (text.empty()) {
-        err = L"DeepSeek вернул пустой ответ";
-        return false;
-    }
-    out = u8toW(text);
-    return true;
+    return false;
 }
 
 // ------------------------------------------------------------------ photo

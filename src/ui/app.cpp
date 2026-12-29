@@ -1709,7 +1709,7 @@ void App::runAuto() {
     if (autoStage == 3 && now - autoTime > 1.1) {
         saveOwnScreenshot();
         autoStage = 99;
-        PostQuitMessage(0);
+        if (!opt.shotPath.empty()) PostQuitMessage(0);
     }
 }
 
